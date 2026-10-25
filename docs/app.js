@@ -12,7 +12,7 @@ const store = {
   set(key, value) { localStorage.setItem(key, JSON.stringify(value)); },
 };
 
-const VERSION = 32; // bump with docs/version.txt on every release
+const VERSION = 33; // bump with docs/version.txt on every release
 const COMMUNITY = 'Verdana Village';
 const START = [1323, 204]; // main entry guard house, in map image pixels
 const ARRIVED_M = 25;
@@ -1528,6 +1528,8 @@ function renderSettings() {
       ['App version', VERSION],
       ['Google', settings.url ? 'connected' : 'not set up yet'],
       ['Waiting to send', items.partial ? 'could not read phone storage just now (nothing is deleted; reopen the app)' : items.filter(i => i.type === 'photo').length + ' photos, ' + items.filter(i => i.type === 'note').length + ' notes' + (memQueue.length ? ' (' + memQueue.length + ' held in memory only: keep the app open)' : '')],
+      ['Google storage', settings.storage && settings.storage.limit ? GB(settings.storage.used) + ' of ' + GB(settings.storage.limit) + ' used' + (settings.storage.trash ? ', ' + GB(settings.storage.trash) + ' in the trash' : '') : 'update the Google script to see this'],
+      ['Old runs', !settings.storage ? '-' : settings.storage.purge ? 'deleted for good after ' + settings.expireDays + ' days' : 'moved to the Drive trash (turn on the Drive service in the script to delete them for good)'],
       ['Last delivered', delivery.lastOk || 'nothing yet'],
       ['Last problem', delivery.lastError || 'none'],
     ].map(([k, v]) => '<b>' + esc(k) + ':</b> ' + esc(v)).join('<br>');
@@ -1571,6 +1573,7 @@ async function adoptServer() {
   settings.teamKey = out.teamKey || '';
   settings.backend = out.version || 1;
   settings.adopted = true;
+  noteStorage(out.storage);
   store.set('settings', settings);
 }
 
@@ -1584,7 +1587,23 @@ async function syncConfig() {
   store.set('agents', agents);
   settings.teamKey = out.teamKey || '';
   settings.backend = out.version || 1;
+  noteStorage(out.storage);
   store.set('settings', settings);
+}
+
+const GB = n => (n / 1073741824).toFixed(1) + ' GB';
+/** Remember how full Google storage is, and warn once a day when it is nearly full, before photos start waiting. */
+function noteStorage(s) {
+  if (!s || !s.limit) return;
+  settings.storage = s;
+  store.set('settings', settings);
+  const pct = s.used / s.limit;
+  if (pct < 0.9 || settings.storageWarned === today()) return;
+  settings.storageWarned = today();
+  store.set('settings', settings);
+  setTimeout(() => alert('Your Google storage is ' + Math.round(pct * 100) + '% full (' + GB(s.used) + ' of ' + GB(s.limit) + ').' +
+    (s.trash > 0.2 * 1073741824 ? ' ' + GB(s.trash) + ' of that is in the Drive trash: emptying it frees the space.' : '') +
+    ' When it is full, Google refuses new photos (they wait safely on this phone until there is room).'), 400);
 }
 
 // ---------- fix orientation of photos already in Drive ----------

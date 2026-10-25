@@ -44,6 +44,7 @@ const ctx = {
     getFolderById: id => { if (!folders[id]) throw new Error('no folder'); return folders[id]; },
     getFileById: id => { if (!files[id]) throw new Error('no file'); return files[id]; },
     Access: { ANYONE_WITH_LINK: 'link' }, Permission: { VIEW: 'view' },
+    getStorageUsed: () => 9e9, getStorageLimit: () => 15e9,
   },
   Utilities: {
     getUuid: () => 'u' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2),
@@ -291,7 +292,35 @@ assert(withPass('teamView', {}).ok, 'clearing the passcode opens the link again'
 r = own('saveAgents', { agents: ctx.agents_() });
 assert.strictEqual(r.passcode, '', 'saving without a passcode field leaves it alone');
 
-// expiry and wipe
+// expiry: old runs leave Google storage for good once the Drive service is on; nothing else is touched
+const community = ctx.child_(ctx.rootFolder_(), C, true);
+const mkRun = (date, trashed) => { const d = community.createFolder(date); d.createFolder('Gita').createFolder('Lot 5').createFile({ name: 'Lot 5 - 01.jpg', mime: 'image/jpeg', bytes: Buffer.alloc(10) }); d.trashed = !!trashed; return d; };
+const todayStr = ctx.Utilities.formatDate(new Date(), 'America/New_York', 'yyyy-MM-dd');
+const oldLive = mkRun('2025-01-05'), oldTrashed = mkRun('2025-01-19', true), recent = mkRun(todayStr === '2026-10-25' ? '2026-10-26' : todayStr);
+const notARun = community.createFolder('Keep me');
+const personal = ctx.DriveApp.createFolder('Andrew personal 2025-01-05'); personal.trashed = true;
+delete ctx.Drive;
+r = own('ping', {});
+assert(r.storage && r.storage.purge === false && r.storage.used === 9e9 && r.storage.limit === 15e9, 'storage shown without the Drive service');
+assert(ctx.cleanup() >= 1 && oldLive.trashed && community.kids.includes(oldTrashed) && !recent.isTrashed() && !notARun.trashed, 'without the Drive service: old runs to the trash, as before');
+oldLive.trashed = false;
+const removedIds = [];
+ctx.Drive = {
+  Files: { remove: id => { const f = folders[id]; removedIds.push(id); f.parent.kids = f.parent.kids.filter(k => k !== f); } },
+  About: { get: () => ({ storageQuota: { usage: '14200000000', limit: '16106127360', usageInDriveTrash: '2100000000' } }) },
+};
+r = own('ping', {});
+assert(r.storage.purge && r.storage.used === 14.2e9 && r.storage.trash === 2.1e9, 'full storage numbers with the Drive service');
+const n = ctx.cleanup();
+assert(n >= 2 && removedIds.includes(oldLive.id) && removedIds.includes(oldTrashed.id), 'expired runs deleted for good, including one already in the trash');
+assert(community.kids.includes(recent) && !recent.isTrashed() && community.kids.includes(notARun) && !removedIds.includes(personal.id), 'recent runs, other folders and anything outside Pulte Pics untouched');
+ctx.Drive.Files.remove = () => { throw new Error('Drive refused'); };
+const stubborn = mkRun('2025-02-02');
+ctx.cleanup();
+assert(stubborn.trashed, 'if deleting for good fails, the run still goes to the trash');
+delete ctx.Drive;
+
+// wipe
 ctx.cleanup();
 r = own('wipe', {});
 assert(r.ok && r.runs >= 0, 'wipe ran (the daily cleanup may already have removed old test runs, depending on the date)');

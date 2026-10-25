@@ -116,13 +116,47 @@ function checkPasscode_(req) {
 
 function config_() {
   return {
-    version: 13,
+    version: 14,
     passcode: PROPS.getProperty('PASSCODE') || '',
     nextRun: PROPS.getProperty('NEXT_RUN') || '',
     teamKey: teamKey_(),
     agents: agents_(),
     expireDays: Number(PROPS.getProperty('EXPIRE_DAYS') || DEFAULT_EXPIRE_DAYS),
+    storage: storage_(),
   };
+}
+
+/** The Drive service, when it is switched on in the script editor (Services > Drive API). Needed to delete for good. */
+function driveService_() {
+  return typeof Drive !== 'undefined' && !!(Drive.Files && Drive.Files.remove);
+}
+
+/** How full the Google account is (Gmail and Google Photos share it), and whether expired runs are deleted for good. */
+function storage_() {
+  const out = { purge: driveService_(), used: 0, limit: 0, trash: 0 };
+  try {
+    if (out.purge && Drive.About) {
+      const a = Drive.About.get({ fields: 'storageQuota' });
+      if (a.storageQuota) {
+        out.used = Number(a.storageQuota.usage || 0); out.limit = Number(a.storageQuota.limit || 0); out.trash = Number(a.storageQuota.usageInDriveTrash || 0);
+      } else if (a.quotaBytesTotal) {
+        out.used = Number(a.quotaBytesUsedAggregate || a.quotaBytesUsed || 0); out.limit = Number(a.quotaBytesTotal); out.trash = Number(a.quotaBytesUsedInTrash || 0);
+      }
+    }
+  } catch (err) { /* fall back to the simpler numbers below */ }
+  try {
+    if (!out.limit) { out.used = DriveApp.getStorageUsed(); out.limit = DriveApp.getStorageLimit(); }
+  } catch (err) { /* not available: the app just does not show it */ }
+  return out;
+}
+
+/** Delete a folder and everything in it for good; without the Drive service it goes to the trash instead. */
+function deleteForGood_(item) {
+  if (driveService_()) {
+    try { Drive.Files.remove(item.getId()); return true; } catch (err) { /* fall back to the trash */ }
+  }
+  if (!item.isTrashed()) item.setTrashed(true);
+  return false;
 }
 
 function saveAgents_(req) {
@@ -789,17 +823,34 @@ function wipe_() {
 
 // ---------- expiry ----------
 
-/** Daily trigger: trash run folders older than EXPIRE_DAYS. */
+/**
+ * Daily trigger: run folders older than EXPIRE_DAYS are deleted for good, so they stop taking up Google storage
+ * (a run is about 1 GB, and the trash would keep it another 30 days). Old runs already in the trash go too.
+ * Without the Drive service switched on, they are moved to the trash as before.
+ * Only dated run folders inside Pulte Pics are ever touched. Run it from the editor to free space straight away.
+ */
 function cleanup() {
   const days = Number(PROPS.getProperty('EXPIRE_DAYS') || DEFAULT_EXPIRE_DAYS);
   const cutoff = new Date(Date.now() - days * 86400000);
+  const purge = driveService_();
+  let removed = 0;
   const communities = rootFolder_().getFolders();
   while (communities.hasNext()) {
-    const dates = communities.next().getFolders();
-    while (dates.hasNext()) {
-      const d = dates.next();
+    const c = communities.next();
+    if (c.isTrashed()) continue;
+    const runs = [], seen = {};
+    const collect = it => { while (it.hasNext()) { const f = it.next(); if (!seen[f.getId()]) { seen[f.getId()] = 1; runs.push(f); } } };
+    collect(c.getFolders());
+    if (purge) { try { collect(c.searchFolders('trashed = true')); } catch (err) { /* only the folders still in place */ } }
+    runs.forEach(d => {
       const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d.getName());
-      if (m && new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) < cutoff) { d.setTrashed(true); changed_(); }
-    }
+      if (!m || new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) >= cutoff) return;
+      if (d.isTrashed() && !purge) return;
+      deleteForGood_(d);
+      removed++;
+      changed_();
+    });
   }
+  Logger.log(removed + ' expired run' + (removed === 1 ? '' : 's') + (purge ? ' deleted for good.' : ' moved to the trash (switch on Services > Drive API to delete for good).'));
+  return removed;
 }
