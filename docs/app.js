@@ -12,7 +12,7 @@ const store = {
   set(key, value) { localStorage.setItem(key, JSON.stringify(value)); },
 };
 
-const VERSION = 33; // bump with docs/version.txt on every release
+const VERSION = 34; // bump with docs/version.txt on every release
 const COMMUNITY = 'Verdana Village';
 const START = [1323, 204]; // main entry guard house, in map image pixels
 const ARRIVED_M = 25;
@@ -1205,18 +1205,19 @@ const video = $('#cam-video');
 /** Short button label for a back camera: iPhone names them "Back Ultra Wide Camera", "Back Camera"... */
 function lensLabel(name) {
   if (/ultra/i.test(name)) return '.5';
-  if (/tele/i.test(name)) return 'Tele';
-  if (/dual|triple/i.test(name)) return 'Auto';
+  if (/tele|dual|triple|lidar|depth|desk/i.test(name)) return ''; // only the plain 1x and .5 lenses are offered
   return '1x';
 }
 
 async function findLenses() {
   const all = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
   const back = all.filter(d => /back|rear|environment/i.test(d.label));
-  lenses = (back.length ? back : []).map(d => ({ id: d.deviceId, label: lensLabel(d.label) }));
-  // plain .5 and 1x first; the combined "Auto" cameras switch lenses on their own
-  const rank = { '.5': 0, '1x': 1, 'Tele': 2, 'Auto': 3 };
-  lenses.sort((a, b) => rank[a.label] - rank[b.label]);
+  lenses = [];
+  for (const d of back) {
+    const label = lensLabel(d.label);
+    if (label && !lenses.some(l => l.label === label)) lenses.push({ id: d.deviceId, label });
+  }
+  lenses.sort((a, b) => (a.label === '.5' ? 0 : 1) - (b.label === '.5' ? 0 : 1));
   const live = stream && stream.getVideoTracks()[0].getSettings().deviceId;
   $('#cam-lenses').innerHTML = lenses.length > 1 ? lenses.map(l => `<button data-lens="${esc(l.id)}" class="${l.id === (lensId || live) ? 'on' : ''}">${esc(l.label)}</button>`).join('') : '';
 }
@@ -1282,7 +1283,24 @@ function uprightFrame(src, w, h) {
   return c;
 }
 
+let camGen = 0; // bumped on every open and close, so a slow camera start never outlives a newer one
+
+/**
+ * Undo any page zoom. Turning the phone can leave iPhone zoomed in on the whole app (pinching used to be the only
+ * way out); nudging the viewport setting makes it snap back to normal size.
+ */
+const viewportMeta = document.querySelector('meta[name=viewport]');
+const viewportBase = viewportMeta ? viewportMeta.content : '';
+function unzoom() {
+  if (!viewportMeta) return;
+  if (window.visualViewport && Math.abs(window.visualViewport.scale - 1) < 0.01) return;
+  viewportMeta.content = viewportBase + ', minimum-scale=1';
+  requestAnimationFrame(() => { viewportMeta.content = viewportBase; });
+}
+
 async function openCamera() {
+  const gen = ++camGen;
+  unzoom();
   // iPhone only shares tilt readings after a tap, and this runs straight from one: ask for both before anything waits
   if (window.DeviceOrientationEvent && DeviceOrientationEvent.requestPermission) DeviceOrientationEvent.requestPermission().catch(() => 'denied');
   if (window.DeviceMotionEvent && DeviceMotionEvent.requestPermission) DeviceMotionEvent.requestPermission().catch(() => 'denied');
@@ -1306,14 +1324,29 @@ async function openCamera() {
       lensId = ''; // the remembered lens is gone: fall back to the default back camera
       stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: Object.assign({ facingMode: { ideal: 'environment' } }, size) });
     }
-    findLenses();
+    if (gen !== camGen) { stopStream(stream); return; } // closed, or another lens picked, while this one started
+    await findLenses().catch(() => {});
+    if (gen !== camGen) return;
+    // the phone's default back camera can be a combined "Auto" one: use the plain 1x lens instead
+    const live = stream.getVideoTracks()[0].getSettings().deviceId;
+    const one = lenses.find(l => l.label === '1x');
+    if (one && live && !lenses.some(l => l.id === live) && !openCamera.swapping) {
+      lensId = one.id;
+      store.set('lens', lensId);
+      stopStream(stream);
+      stream = null;
+      openCamera.swapping = true; // only once: if the phone will not give the 1x lens, keep what it gives
+      try { return await openCamera(); } finally { openCamera.swapping = false; }
+    }
     video.srcObject = stream;
     video.play().catch(() => {});
     if (!video.videoWidth) await new Promise(r => video.addEventListener('loadedmetadata', r, { once: true }));
     await sharpen(stream.getVideoTracks()[0]);
+    if (gen !== camGen) return;
     setupTorch(stream.getVideoTracks()[0]);
     showCamSize();
   } catch (e) {
+    if (gen !== camGen) return;
     closeCamera();
     alert('The camera would not start (' + e.message + '). Use "Add from library" instead.');
   }
@@ -1343,12 +1376,18 @@ $('#cam-flip').addEventListener('click', () => {
   $('#cam-flip').textContent = flip ? 'Flipped' : 'Flip';
 });
 video.addEventListener('resize', () => { if (stream) showCamSize(); });
-window.addEventListener('resize', () => { if (stream) { const t = tilt; tilt = null; setTilt(t); } });
+window.addEventListener('resize', () => { if (stream) { const t = tilt; tilt = null; setTilt(t); unzoom(); } });
+window.addEventListener('orientationchange', () => setTimeout(unzoom, 350));
+// no pinch-zooming the page while the camera is up (it only ever zoomed the app, never the photo)
+['gesturestart', 'gesturechange'].forEach(ev => $('#camera').addEventListener(ev, e => e.preventDefault()));
+
+function stopStream(s) { if (s) s.getTracks().forEach(t => t.stop()); }
 
 function closeCamera() {
+  camGen++;
   window.removeEventListener('deviceorientation', onOrient);
   window.removeEventListener('devicemotion', onMotion);
-  if (stream) stream.getTracks().forEach(t => t.stop());
+  stopStream(stream);
   stream = null;
   video.srcObject = null;
   $('#camera').classList.add('hide');
@@ -1402,7 +1441,7 @@ $('#cam-lenses').addEventListener('click', e => {
   if (!e.target.dataset.lens) return;
   lensId = e.target.dataset.lens;
   store.set('lens', lensId);
-  if (stream) stream.getTracks().forEach(t => t.stop());
+  stopStream(stream);
   stream = null;
   openCamera();
 });
